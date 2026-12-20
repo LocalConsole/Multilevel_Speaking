@@ -3,7 +3,8 @@
 // onrender.com and every request is passed through, unchanged, to the Cloudflare Worker.
 // No dependencies: Node 18+ (global fetch). Env: WORKER_URL (default below), PORT (Render sets it).
 import http from "node:http";
-import { Readable } from "node:stream";
+import { Readable, pipeline } from "node:stream";
+import { createGzip } from "node:zlib";
 
 const WORKER = (process.env.WORKER_URL || "https://multilevel.multilevel-bot.workers.dev").replace(/\/$/, "");
 const PORT = process.env.PORT || 10000;
@@ -25,8 +26,17 @@ http.createServer(async (req, res) => {
     const out = {};
     r.headers.forEach((v, k) => { if (!HOP.has(k) && k !== "content-encoding") out[k] = v; });
     if (out.location) out.location = out.location.replace(WORKER, "");
+    // fetch already unpacked the worker answer, so without this phones download ~3 MB of app code uncompressed
+    const zip = r.status === 200 && r.body && req.method === "GET" && /\bgzip\b/.test(req.headers["accept-encoding"] || "")
+      && /^(text\/|application\/(javascript|json)|image\/svg)/.test(out["content-type"] || "");
+    if (zip) { out["content-encoding"] = "gzip"; out.vary = "Accept-Encoding"; delete out.etag; }
+    // files with a content hash in the name never change: the phone keeps them between visits
+    if (r.status === 200 && /^\/m\/(_expo\/static|assets)\//.test(req.url) && !/html/.test(out["content-type"] || "")) out["cache-control"] = "public, max-age=31536000, immutable";
     res.writeHead(r.status, out);
-    if (r.body && req.method !== "HEAD") Readable.fromWeb(r.body).pipe(res); else res.end();
+    if (!r.body || req.method === "HEAD") return res.end();
+    const body = Readable.fromWeb(r.body);
+    const done = (e) => e && console.error(req.method, req.url, e.message);
+    if (zip) pipeline(body, createGzip(), res, done); else pipeline(body, res, done);
   } catch (e) {
     console.error(req.method, req.url, e?.message);
     if (!res.headersSent) res.writeHead(502, { "Content-Type": "application/json" });
